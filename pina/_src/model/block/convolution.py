@@ -3,7 +3,11 @@
 from abc import ABCMeta, abstractmethod
 import torch
 from pina._src.model.block.stride import Stride
-from pina._src.model.block.utils_convolution import optimizing
+from pina._src.model.block.utils_convolution import (
+    BoxSearch,
+    NeighborSearch,
+    optimizing,
+)
 
 
 class BaseContinuousConv(torch.nn.Module, metaclass=ABCMeta):
@@ -62,6 +66,7 @@ class BaseContinuousConv(torch.nn.Module, metaclass=ABCMeta):
         model=None,
         optimize=False,
         no_overlap=False,
+        neighbor_search=None,
     ):
         """
         Initialization of the :class:`BaseContinuousConv` class.
@@ -81,6 +86,9 @@ class BaseContinuousConv(torch.nn.Module, metaclass=ABCMeta):
             transposed continuous filter. It should be used only when the filter
             positions do not overlap for different strides.
             Default is ``False``.
+        :param NeighborSearch neighbor_search: The neighbor search strategy
+            used to find the mesh points inside each filter stride. If ``None``,
+            :class:`BoxSearch` is used. Default is ``None``.
         :raises ValueError: If ``input_numb_field`` is not an integer.
         :raises ValueError: If ``output_numb_field`` is not an integer.
         :raises ValueError: If ``filter_dim`` is not a list or tuple.
@@ -130,6 +138,14 @@ class BaseContinuousConv(torch.nn.Module, metaclass=ABCMeta):
 
         if no_overlap:
             raise NotImplementedError
+
+        if neighbor_search is None:
+            neighbor_search = BoxSearch()
+        if not isinstance(neighbor_search, NeighborSearch):
+            raise ValueError(
+                "neighbor_search must be an instance of NeighborSearch."
+            )
+        self._neighbor_search = neighbor_search
 
         self.transpose = self.transpose_overlap
 
@@ -195,6 +211,16 @@ class BaseContinuousConv(torch.nn.Module, metaclass=ABCMeta):
         :rtype: dict
         """
         return self._stride
+
+    @property
+    def neighbor_search(self):
+        """
+        The neighbor search strategy.
+
+        :return: The neighbor search strategy.
+        :rtype: NeighborSearch
+        """
+        return self._neighbor_search
 
     @property
     def filter_dim(self):
