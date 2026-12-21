@@ -25,12 +25,18 @@ import torch
 import matplotlib.pyplot as plt
 import torchvision  # for MNIST dataset
 import warnings
+import time
 
 from pina import Trainer
 from pina.problem.zoo import SupervisedProblem
-from pina.solver import SupervisedSolver
+from pina.solver import SupervisedSingleModelSolver
 from pina.trainer import Trainer
-from pina.model.block import ContinuousConvBlock
+from pina.model.block import (
+    ContinuousConvBlock,
+    BoxSearch,
+    GridSearch,
+    TreeSearch,
+)
 from pina.model import FeedForward  # for building AE and MNIST classification
 
 warnings.filterwarnings("ignore")
@@ -345,22 +351,25 @@ class ContinuousClassifier(torch.nn.Module):
         return self.nn(x[..., -1].flatten(1))
 
 
-# We now aim to solve a classification problem. For this we will use the `SupervisedSolver` and the `SupervisedProblem`. The input of the supervised problems are the images, while the output the corresponding class. We will train with `CrossEntropyLoss`.
+# We now aim to solve a classification problem. For this we will use the `SupervisedSingleModelSolver` and the `SupervisedProblem`. Because the supervised single-model solver works on prediction-target residuals, we encode the MNIST labels as one-hot vectors so their shape matches the 10-class output of the classifier. We then train with `MSELoss`.
 
 # In[ ]:
 
 
 # setting the problem
+train_targets = torch.nn.functional.one_hot(
+    train_data.train_labels, num_classes=10
+).float()
 problem = SupervisedProblem(
     input_=train_data.train_data.unsqueeze(1),  # adding channel dimension
-    output_=train_data.train_labels,
+    output_=train_targets,
 )
 
 # setting the solver
-solver = SupervisedSolver(
+solver = SupervisedSingleModelSolver(
     problem=problem,
     model=ContinuousClassifier(),
-    loss=torch.nn.CrossEntropyLoss(),
+    loss=torch.nn.MSELoss(),
     use_lt=False,
 )
 
@@ -390,6 +399,9 @@ with torch.no_grad():
     for data in trainer.data_module.test_dataloader():
         test_data = data["data"]
         images, labels = test_data["input"], test_data["target"]
+        # if targets are one-hot vectors, convert back to class indices
+        if labels.ndim > 1 and labels.shape[-1] > 1:
+            labels = labels.argmax(dim=1)
         # calculate outputs by running images through the network
         outputs = solver(images)
         # the class with the highest energy is what we choose as prediction
@@ -397,7 +409,7 @@ with torch.no_grad():
         total += labels.size(0)
         correct += (predicted == labels).sum().item()
 
-print(f"Accuracy of the network on the test images: {(correct / total):.3%}")
+print(f"Accuracy of the network on the test images: {(correct / total):.2%}")
 
 
 # As we can see we have very good performance for having trained only for 1 epoch! Nevertheless, we are still using structured data... Let's see how we can build an autoencoder for unstructured data now.
@@ -457,7 +469,7 @@ plt.show()
 
 
 class Encoder(torch.nn.Module):
-    def __init__(self, hidden_dimension):
+    def __init__(self, hidden_dimension, optimize=True, neighbor_search=None):
         super().__init__()
 
         # convolutional block
@@ -471,7 +483,8 @@ class Encoder(torch.nn.Module):
                 "direction": [1, 1.0],
             },
             filter_dim=[0.15, 0.15],
-            optimize=True,
+            optimize=optimize,
+            neighbor_search=neighbor_search,
         )
         # feedforward net
         self.nn = FeedForward(
@@ -488,7 +501,7 @@ class Encoder(torch.nn.Module):
 
 
 class Decoder(torch.nn.Module):
-    def __init__(self, hidden_dimension):
+    def __init__(self, hidden_dimension, optimize=True, neighbor_search=None):
         super().__init__()
 
         # convolutional block
@@ -502,7 +515,8 @@ class Decoder(torch.nn.Module):
                 "direction": [1, 1.0],
             },
             filter_dim=[0.15, 0.15],
-            optimize=True,
+            optimize=optimize,
+            neighbor_search=neighbor_search,
         )
         # feedforward net
         self.nn = FeedForward(
@@ -524,11 +538,21 @@ class Decoder(torch.nn.Module):
 
 
 class Autoencoder(torch.nn.Module):
-    def __init__(self, hidden_dimension=10):
+    def __init__(
+        self, hidden_dimension=10, optimize=True, neighbor_search=None
+    ):
         super().__init__()
 
-        self.encoder = Encoder(hidden_dimension)
-        self.decoder = Decoder(hidden_dimension)
+        self.encoder = Encoder(
+            hidden_dimension,
+            optimize=optimize,
+            neighbor_search=neighbor_search,
+        )
+        self.decoder = Decoder(
+            hidden_dimension,
+            optimize=optimize,
+            neighbor_search=neighbor_search,
+        )
 
     def forward(self, x):
         # saving grid for later upsampling
@@ -540,7 +564,8 @@ class Autoencoder(torch.nn.Module):
         return out
 
 
-# Now, let's proceed with training the autoencoder by minimizing the mean squared error (MSE) loss and optimizing using the Adam optimizer. We'll use the `SupervisedSolver` for the training, and the problem will be defined as a simple problem inherited from `AbstractProblem`.
+# Now, let's proceed with training the autoencoder by minimizing the mean squared error (MSE) loss and optimizing using the Adam optimizer. We'll use the `SupervisedSingleModelSolver` for the training, and the problem will be defined as a simple problem inherited from `AbstractProblem`.
+
 
 # In[ ]:
 
@@ -550,7 +575,7 @@ problem = SupervisedProblem(input_data, input_data)
 
 
 # define the solver
-solver = SupervisedSolver(
+solver = SupervisedSingleModelSolver(
     problem=problem,
     model=Autoencoder(),
     loss=torch.nn.MSELoss(),
@@ -607,7 +632,71 @@ def l2_error(input_, target):
 print(f"l2 error: {l2_error(input_data[0, 0, :, -1], output[0, 0, :, -1]):.2%}")
 
 
-# The $l_2$ error is approximately $4\%$, which is quite low considering that we only use **one** convolutional layer and a simple feedforward network to reduce the dimension. Now, let's explore some of the unique features of the filter.
+# The $l_2$ error is approximately $4\%$, which is quite low considering that we only use **one** convolutional layer and a simple feedforward network to reduce the dimension. Let's compare the three neighbor search strategies (`BoxSearch`, `GridSearch`, and `TreeSearch`) together with the effect of caching the neighbor index with `optimize=True` versus recomputing it with `optimize=False`. `TreeSearch` requires `scipy` and is skipped when it is not installed.
+
+# In[ ]:
+
+
+def train_autoencoder(neighbor_search, optimize, max_epochs=100):
+    torch.manual_seed(seed)
+    model = Autoencoder(
+        hidden_dimension=10,
+        optimize=optimize,
+        neighbor_search=neighbor_search,
+    )
+    problem = SupervisedProblem(input_data, input_data)
+    solver = SupervisedSingleModelSolver(
+        problem=problem,
+        model=model,
+        loss=torch.nn.MSELoss(),
+        use_lt=False,
+    )
+    trainer = Trainer(
+        solver,
+        max_epochs=max_epochs,
+        accelerator="cpu",
+        enable_model_summary=False,
+        train_size=1.0,
+        val_size=0.0,
+        test_size=0.0,
+    )
+    start = time.perf_counter()
+    trainer.train()
+    elapsed = time.perf_counter() - start
+
+    solver.eval()
+    with torch.no_grad():
+        reconstruction = solver(input_data)
+    error = l2_error(
+        input_data[0, 0, :, -1], reconstruction[0, 0, :, -1]
+    ).item()
+    return elapsed, error
+
+
+available_searches = [
+    ("BoxSearch", BoxSearch),
+    ("GridSearch", GridSearch),
+]
+try:
+    import scipy  # noqa: F401
+
+    available_searches.append(("TreeSearch", TreeSearch))
+except ImportError:
+    print("scipy is not installed: skipping TreeSearch in the comparison.")
+
+print(f"{'Search':<12} {'optimize':<9} {'time (s)':<10} {'l2 error'}")
+for search_name, search_class in available_searches:
+    for optimize in (True, False):
+        elapsed, error = train_autoencoder(
+            neighbor_search=search_class(), optimize=optimize
+        )
+        print(
+            f"{search_name:<12} {str(optimize):<9} {elapsed:<10.2f} "
+            f"{error:.2%}"
+        )
+
+
+# Now, let's explore some of the unique features of the filter.
 #
 # ### Upsampling with the Filter
 #

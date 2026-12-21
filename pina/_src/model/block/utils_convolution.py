@@ -439,7 +439,11 @@ def map_points_(x, filter_position):
 
 def optimizing(f):
     """
-    Decorator to call the function only once per convolution direction.
+    Decorator to call the function only once per convolution direction and
+    input shape.
+
+    The initialization is recomputed when the batch shape, device, or dtype
+    changes, so that ``optimize=True`` also works with a final incomplete batch.
 
     :param f: python function
     :type f: Callable
@@ -452,18 +456,21 @@ def optimizing(f):
         :param args: The arguments of the function.
         :param kwargs: The keyword arguments of the function.
         """
-        if kwargs["type_"] == "forward":
-            if not wrapper.has_run:
-                wrapper.has_run = True
-                return f(*args, **kwargs)
+        type_ = kwargs["type_"]
+        if type_ not in ("forward", "inverse"):
+            return f(*args, **kwargs)
+
+        x = args[0]
+        key = (tuple(x.shape), x.device, x.dtype)
+        last_key = getattr(wrapper, f"_last_{type_}_key", None)
+        if last_key == key:
             return None
 
-        if kwargs["type_"] == "inverse":
-            if not wrapper.has_run_inverse:
-                wrapper.has_run_inverse = True
-                return f(*args, **kwargs)
-            return None
-
+        setattr(wrapper, f"_last_{type_}_key", key)
+        if type_ == "forward":
+            wrapper.has_run = True
+        else:
+            wrapper.has_run_inverse = True
         return f(*args, **kwargs)
 
     wrapper.has_run = False
