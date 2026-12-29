@@ -64,7 +64,8 @@ class Integral:
         :return: The discrete integral.
         :rtype: torch.Tensor
         """
-        cs_idxes = self._prepend_zero(torch.cumsum(torch.tensor(idx), 0))
+        idx = torch.as_tensor(idx, dtype=torch.long, device=x.device)
+        cs_idxes = self._prepend_zero(torch.cumsum(idx, 0))
         cs = self._prepend_zero(torch.cumsum(x.flatten() * y.flatten(), 0))
         return cs[cs_idxes[1:]] - cs[cs_idxes[:-1]]
 

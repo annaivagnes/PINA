@@ -1,4 +1,10 @@
-from pina.model.block import ContinuousConvBlock
+from pina.model.block import (
+    BoxSearch,
+    ContinuousConvBlock,
+    DiskSearch,
+    GridSearch,
+    TreeSearch,
+)
 import torch
 
 
@@ -127,6 +133,95 @@ def test_backward():
     l = torch.mean(conv(x))
     l.backward()
     assert x._grad.shape == torch.Size([2, 2, 20, 3])
+
+
+def test_neighbor_search_equivalence():
+    conv = ContinuousConvBlock(
+        channel_input,
+        channel_output,
+        dim,
+        stride,
+        model=MLP,
+    )
+    box_index = BoxSearch()(x, conv.stride, conv.filter_dim)
+    grid_index = GridSearch()(x, conv.stride, conv.filter_dim)
+
+    def index_triples(index):
+        return sorted(
+            zip(
+                index.pair_lead_idx.tolist(),
+                index.pair_stride_idx.tolist(),
+                index.pair_point_idx.tolist(),
+            )
+        )
+
+    assert index_triples(box_index) == index_triples(grid_index)
+
+    try:
+        tree_index = TreeSearch()(x, conv.stride, conv.filter_dim)
+    except ImportError:
+        return
+    assert index_triples(box_index) == index_triples(tree_index)
+
+
+def test_disk_search():
+    model = MLP
+
+    for normalize in (False, True):
+        search = DiskSearch(radius=1.5, sigma=0.5, normalize=normalize)
+        conv = ContinuousConvBlock(
+            channel_input,
+            channel_output,
+            dim,
+            stride,
+            model=model,
+            neighbor_search=search,
+        )
+        output = conv(x)
+        assert output.shape == (batch, channel_output, 16, 3)
+
+        weights = conv._index.pair_weight
+        assert weights is not None
+        assert torch.isfinite(weights).all()
+        assert (weights >= 0).all()
+        assert (weights <= 1).all()
+
+        if normalize:
+            index = conv._index
+            offset = 0
+            for lead in range(index.lead_shape[0] * index.lead_shape[1]):
+                for stride_idx in range(index.n_strides):
+                    count = int(
+                        index.counts_per_stride[lead, stride_idx].item()
+                    )
+                    if count:
+                        assert torch.allclose(
+                            index.pair_weight[
+                                offset : offset + count
+                            ].sum(),
+                            torch.tensor(1.0),
+                            atol=1e-5,
+                        )
+                    offset += count
+
+
+def test_optimize_variable_batch():
+    model = MLP
+    conv = ContinuousConvBlock(
+        channel_input,
+        channel_output,
+        dim,
+        stride,
+        model=model,
+        optimize=True,
+    )
+    out = conv(x)
+    assert out.shape == (batch, channel_output, 16, 3)
+
+    # a different batch shape must trigger recomputation of the cached index
+    x_small = x[:1]
+    out_small = conv(x_small)
+    assert out_small.shape == (1, channel_output, 16, 3)
 
 
 def test_transpose():

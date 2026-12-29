@@ -8,6 +8,11 @@ AVNO), spectral convolutions, and coordinate embeddings (Fourier Features).
 
 __all__ = [
     "ContinuousConvBlock",
+    "NeighborSearch",
+    "BoxSearch",
+    "GridSearch",
+    "DiskSearch",
+    "TreeSearch",
     "ResidualBlock",
     "EnhancedLinear",
     "SpectralConvBlock1D",
@@ -29,6 +34,13 @@ __all__ = [
 ]
 
 from pina._src.model.block.convolution_2d import ContinuousConvBlock
+from pina._src.model.block.utils_convolution import (
+    NeighborSearch,
+    BoxSearch,
+    GridSearch,
+    DiskSearch,
+    TreeSearch,
+)
 from pina._src.model.block.residual import ResidualBlock, EnhancedLinear
 from pina._src.model.block.spectral import (
     SpectralConvBlock1D,
