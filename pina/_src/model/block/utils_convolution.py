@@ -22,6 +22,9 @@ class NeighborIndex:
         index and stride. Shape is ``[n_lead, n_strides]``.
     :param tuple lead_shape: The shape of the leading dimensions, e.g.
         ``(batch, channels)``.
+    :param torch.Tensor pair_weight: Optional weight for each neighbor pair.
+        It must have the same length and ordering as ``pair_point_idx``.
+        Default is ``None``.
     """
 
     def __init__(
@@ -31,12 +34,19 @@ class NeighborIndex:
         pair_lead_idx,
         counts_per_stride,
         lead_shape,
+        pair_weight=None,
     ):
         self.pair_point_idx = pair_point_idx
         self.pair_stride_idx = pair_stride_idx
         self.pair_lead_idx = pair_lead_idx
         self.counts_per_stride = counts_per_stride
         self.lead_shape = tuple(lead_shape)
+        if pair_weight is not None:
+            if pair_weight.shape[0] != pair_point_idx.shape[0]:
+                raise ValueError(
+                    "pair_weight must have the same length as pair_point_idx."
+                )
+        self.pair_weight = pair_weight
 
         lead_counts = counts_per_stride.sum(dim=-1)
         zeros = torch.zeros(
@@ -59,16 +69,20 @@ class NeighborIndex:
         Get the neighbor pairs for a single leading index.
 
         :param int lead_idx: The leading index.
-        :return: A tuple containing point indices, stride indices, and the
-            number of pairs per stride.
+        :return: A tuple containing point indices, stride indices, the number
+            of pairs per stride, and optional pair weights.
         :rtype: tuple
         """
         start = int(self._lead_indptr[lead_idx].item())
         end = int(self._lead_indptr[lead_idx + 1].item())
+        weights = None
+        if self.pair_weight is not None:
+            weights = self.pair_weight[start:end]
         return (
             self.pair_point_idx[start:end],
             self.pair_stride_idx[start:end],
             self.counts_per_stride[lead_idx],
+            weights,
         )
 
 
@@ -307,6 +321,188 @@ class GridSearch(NeighborSearch):
             (n_strides,) + tuple(lead_shape) + (n_points,)
         )
         return _masks_to_neighbor_index(masks)
+
+
+class DiskSearch(NeighborSearch):
+    r"""
+    Radial neighbor search with truncated Gaussian weights.
+
+    Points are selected if they fall inside a disk centered at the filter
+    center :math:`\text{stride} + \text{filter_dim} / 2`:
+
+    .. math::
+
+        \|x_p - c_k\|_2 \le R.
+
+    Each selected pair is weighted by a Gaussian truncated at radius ``R``:
+
+    .. math::
+
+        w_{p,k} = \exp\left(-\frac{\|x_p - c_k\|_2^2}{2\sigma^2}\right).
+
+    The weights can optionally be normalized per stride so that they sum to
+    one for each batch/channel and stride.
+
+    :param float radius: The disk radius ``R``.
+    :param float sigma: The Gaussian standard deviation. If ``None``, it is
+        set to ``radius / 3``. Default is ``None``.
+    :param bool normalize: If ``True``, normalize the weights per stride.
+        Default is ``False``.
+
+    :Example:
+
+        >>> from pina._src.model.block.utils_convolution import DiskSearch
+        >>> x = torch.rand(1, 1, 10, 3)
+        >>> stride = torch.rand(4, 2)
+        >>> filter_dim = torch.tensor([0.5, 0.5])
+        >>> neighbor_index = DiskSearch(radius=0.3, sigma=0.1)(
+        ...     x, stride, filter_dim
+        ... )
+    """
+
+    def __init__(self, radius, sigma=None, normalize=False):
+        """
+        Initialization of the :class:`DiskSearch` class.
+
+        :param float radius: The disk radius.
+        :param float sigma: The Gaussian standard deviation. If ``None``, it is
+            set to ``radius / 3``. Default is ``None``.
+        :param bool normalize: If ``True``, normalize the weights per stride.
+            Default is ``False``.
+        """
+        if (
+            not isinstance(radius, (int, float))
+            or isinstance(radius, bool)
+            or radius <= 0
+        ):
+            raise ValueError("radius must be a positive number.")
+        if sigma is None:
+            sigma = radius / 3.0
+        if (
+            not isinstance(sigma, (int, float))
+            or isinstance(sigma, bool)
+            or sigma <= 0
+        ):
+            raise ValueError("sigma must be a positive number.")
+        if not isinstance(normalize, bool):
+            raise ValueError("normalize must be bool.")
+        self._radius = float(radius)
+        self._sigma = float(sigma)
+        self._normalize = normalize
+
+    @property
+    def radius(self):
+        """
+        The disk radius.
+
+        :return: The radius.
+        :rtype: float
+        """
+        return self._radius
+
+    @property
+    def sigma(self):
+        """
+        The Gaussian standard deviation.
+
+        :return: The standard deviation.
+        :rtype: float
+        """
+        return self._sigma
+
+    def __call__(self, x, stride, filter_dim):
+        """
+        Compute the weighted neighbor index for every stride.
+
+        :param torch.Tensor x: The input tensor.
+        :param torch.Tensor stride: The stride positions.
+        :param torch.Tensor filter_dim: The filter dimensions.
+        :return: The compact weighted neighbor index.
+        :rtype: NeighborIndex
+        """
+        filter_dim = torch.as_tensor(
+            filter_dim, dtype=x.dtype, device=x.device
+        )
+        stride = torch.as_tensor(stride, dtype=x.dtype, device=x.device)
+
+        coords = x[..., :-1].detach()
+        lead_shape = coords.shape[:-2]
+        n_points, dim = coords.shape[-2:]
+        coords_flat = coords.reshape(-1, n_points, dim)
+        n_lead = coords_flat.shape[0]
+        n_strides = stride.shape[0]
+
+        # filter center
+        centers = stride + filter_dim * 0.5
+
+        # use a slightly enlarged bounding box as broad phase
+        expanded_radius = self._radius * (1.0 + 1e-5) + 1e-7
+        bbox_lower = centers - expanded_radius
+        bbox_size = torch.full(
+            (dim,),
+            2.0 * expanded_radius,
+            dtype=x.dtype,
+            device=x.device,
+        )
+        candidates = GridSearch()(x, bbox_lower, bbox_size)
+
+        pair_point_idx = candidates.pair_point_idx
+        pair_stride_idx = candidates.pair_stride_idx
+        pair_lead_idx = candidates.pair_lead_idx
+
+        if pair_point_idx.numel() == 0:
+            counts_per_stride = torch.zeros(
+                (n_lead, n_strides),
+                dtype=torch.long,
+                device=x.device,
+            )
+            return NeighborIndex(
+                pair_point_idx=pair_point_idx,
+                pair_stride_idx=pair_stride_idx,
+                pair_lead_idx=pair_lead_idx,
+                counts_per_stride=counts_per_stride,
+                lead_shape=lead_shape,
+                pair_weight=torch.empty(
+                    0, dtype=x.dtype, device=x.device
+                ),
+            )
+
+        points = coords_flat[pair_lead_idx, pair_point_idx]
+        pair_centers = centers[pair_stride_idx]
+        dist_sq = (points - pair_centers).pow(2).sum(dim=-1)
+        inside = dist_sq <= self._radius**2
+
+        pair_point_idx = pair_point_idx[inside]
+        pair_stride_idx = pair_stride_idx[inside]
+        pair_lead_idx = pair_lead_idx[inside]
+        dist_sq = dist_sq[inside]
+
+        pair_weight = torch.exp(-dist_sq / (2.0 * self._sigma**2))
+
+        group_ids = pair_lead_idx * n_strides + pair_stride_idx
+        group_counts = torch.zeros(
+            n_lead * n_strides, dtype=torch.long, device=x.device
+        )
+        group_counts.index_add_(
+            0, group_ids, torch.ones_like(group_ids)
+        )
+        counts_per_stride = group_counts.view(n_lead, n_strides)
+
+        if self._normalize and pair_weight.numel() > 0:
+            group_weight = torch.zeros_like(group_counts, dtype=x.dtype)
+            group_weight.index_add_(0, group_ids, pair_weight)
+            pair_weight = pair_weight / group_weight[group_ids].clamp_min(
+                torch.finfo(x.dtype).eps
+            )
+
+        return NeighborIndex(
+            pair_point_idx=pair_point_idx,
+            pair_stride_idx=pair_stride_idx,
+            pair_lead_idx=pair_lead_idx,
+            counts_per_stride=counts_per_stride,
+            lead_shape=lead_shape,
+            pair_weight=pair_weight,
+        )
 
 
 class TreeSearch(NeighborSearch):

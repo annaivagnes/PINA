@@ -201,8 +201,8 @@ class ContinuousConvBlock(BaseContinuousConv):
         :param int batch_idx: The batch index.
         :param NeighborIndex index: The compact neighbor index.
         :param torch.Tensor x: Input tensor of shape ``[channel, N, dim]``.
-        :return: Mapped coordinates, field values, point indices, and the
-            number of points per stride for each channel.
+        :return: Mapped coordinates, field values, point indices, the number
+            of points per stride, and optional pair weights for each channel.
         :rtype: tuple
         """
         n_channels = x.shape[0]
@@ -212,10 +212,11 @@ class ContinuousConvBlock(BaseContinuousConv):
         values = []
         point_indices = []
         counts_channels = []
+        weights_channels = []
 
         for channel_idx in range(n_channels):
             lead_idx = batch_idx * n_channels + channel_idx
-            point_idx, stride_idx, counts = index.lead_pairs(lead_idx)
+            point_idx, stride_idx, counts, weights = index.lead_pairs(lead_idx)
 
             channel_x = x[channel_idx]
             points = channel_x[point_idx]
@@ -223,8 +224,15 @@ class ContinuousConvBlock(BaseContinuousConv):
             values.append(points[:, -1])
             point_indices.append(point_idx)
             counts_channels.append(counts)
+            weights_channels.append(weights)
 
-        return mapped_coords, values, point_indices, counts_channels
+        return (
+            mapped_coords,
+            values,
+            point_indices,
+            counts_channels,
+            weights_channels,
+        )
 
     def _find_index(self, X):
         """
@@ -333,7 +341,7 @@ class ContinuousConvBlock(BaseContinuousConv):
         for batch_idx, x in enumerate(X):
 
             # extract mapped points
-            mapped_coords, values, _, counts_channels = (
+            mapped_coords, values, _, counts_channels, weights_channels = (
                 self._extract_mapped_points(batch_idx, self._index, x)
             )
 
@@ -349,6 +357,10 @@ class ContinuousConvBlock(BaseContinuousConv):
                 net = self._net[idx_conv]
                 # calculate filter value
                 staked_output = net(mapped_coords[idx])
+                if weights_channels[idx] is not None:
+                    staked_output = (
+                        staked_output.flatten() * weights_channels[idx]
+                    )
                 # perform integral for all strides in one field
                 integral = self._integral(
                     staked_output, values[idx], counts_channels[idx]
@@ -399,7 +411,7 @@ class ContinuousConvBlock(BaseContinuousConv):
         for batch_idx, x in enumerate(X):
 
             # extract mapped points
-            mapped_coords, _, _, counts_channels = (
+            mapped_coords, _, _, counts_channels, weights_channels = (
                 self._extract_mapped_points(batch_idx, self._index, x)
             )
 
@@ -424,6 +436,10 @@ class ContinuousConvBlock(BaseContinuousConv):
                 net = self._net[idx_conv]
                 # perform transpose convolution for all strides in one field
                 staked_output = net(single_channel_input).flatten()
+                if weights_channels[idx] is not None:
+                    staked_output = (
+                        staked_output * weights_channels[idx]
+                    )
                 integral = staked_output * integral
                 res_tmp.append(integral)
 
@@ -469,7 +485,7 @@ class ContinuousConvBlock(BaseContinuousConv):
         for batch_idx, x in enumerate(X):
 
             # extract mapped points
-            mapped_coords, _, point_indices, counts_channels = (
+            mapped_coords, _, point_indices, counts_channels, weights_channels = (
                 self._extract_mapped_points(batch_idx, self._index, x)
             )
 
@@ -478,6 +494,7 @@ class ContinuousConvBlock(BaseContinuousConv):
                 local_coords = mapped_coords[idx_channel_out]
                 point_idx = point_indices[idx_channel_out]
                 counts = counts_channels[idx_channel_out]
+                weights = weights_channels[idx_channel_out]
 
                 if local_coords.shape[0] == 0:
                     channel_results.append(
@@ -497,6 +514,8 @@ class ContinuousConvBlock(BaseContinuousConv):
                     )
                     net = self._net[idx_conv]
                     staked_output = net(local_coords).flatten()
+                    if weights is not None:
+                        staked_output = staked_output * weights
                     stride_weights = integrals[
                         batch_idx, idx_channel_in
                     ].repeat_interleave(counts)

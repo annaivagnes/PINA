@@ -11,6 +11,7 @@ __all__ = [
     "NeighborSearch",
     "BoxSearch",
     "GridSearch",
+    "DiskSearch",
     "TreeSearch",
     "ResidualBlock",
     "EnhancedLinear",
@@ -37,6 +38,7 @@ from pina._src.model.block.utils_convolution import (
     NeighborSearch,
     BoxSearch,
     GridSearch,
+    DiskSearch,
     TreeSearch,
 )
 from pina._src.model.block.residual import ResidualBlock, EnhancedLinear

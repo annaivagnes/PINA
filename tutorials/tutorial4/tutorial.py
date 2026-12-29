@@ -35,6 +35,7 @@ from pina.model.block import (
     ContinuousConvBlock,
     BoxSearch,
     GridSearch,
+    DiskSearch,
     TreeSearch,
 )
 from pina.model import FeedForward  # for building AE and MNIST classification
@@ -632,7 +633,7 @@ def l2_error(input_, target):
 print(f"l2 error: {l2_error(input_data[0, 0, :, -1], output[0, 0, :, -1]):.2%}")
 
 
-# The $l_2$ error is approximately $4\%$, which is quite low considering that we only use **one** convolutional layer and a simple feedforward network to reduce the dimension. Let's compare the three neighbor search strategies (`BoxSearch`, `GridSearch`, and `TreeSearch`) together with the effect of caching the neighbor index with `optimize=True` versus recomputing it with `optimize=False`. `TreeSearch` requires `scipy` and is skipped when it is not installed.
+# The $l_2$ error is approximately $4\%$, which is quite low considering that we only use **one** convolutional layer and a simple feedforward network to reduce the dimension. Let's compare the neighbor search strategies (`BoxSearch`, `GridSearch`, `TreeSearch`, and `DiskSearch`) together with the effect of caching the neighbor index with `optimize=True` versus recomputing it with `optimize=False`. `TreeSearch` requires `scipy` and is skipped when it is not installed. `DiskSearch` replaces the rectangular filter box with a radial support and applies a truncated Gaussian weight to each neighbor pair.
 
 # In[ ]:
 
@@ -670,30 +671,199 @@ def train_autoencoder(neighbor_search, optimize, max_epochs=100):
     error = l2_error(
         input_data[0, 0, :, -1], reconstruction[0, 0, :, -1]
     ).item()
-    return elapsed, error
+    return elapsed, error, reconstruction[0, 0, :, -1].detach().cpu()
 
 
-available_searches = [
-    ("BoxSearch", BoxSearch),
-    ("GridSearch", GridSearch),
+disk_radius = 0.25 
+disk_sigma = disk_radius / 2.0
+comparison_configs = [
+ #   ("BoxSearch", BoxSearch, True),
+ #   ("BoxSearch", BoxSearch, False),
+ #   ("GridSearch", GridSearch, True),
+    ("GridSearch", GridSearch, False),
 ]
+"""
 try:
     import scipy  # noqa: F401
 
-    available_searches.append(("TreeSearch", TreeSearch))
+    comparison_configs.extend(
+        [
+            ("TreeSearch", TreeSearch, True),
+            ("TreeSearch", TreeSearch, False),
+        ]
+    )
 except ImportError:
     print("scipy is not installed: skipping TreeSearch in the comparison.")
+"""
+comparison_configs.extend(
+    [
+        ("DiskSearch", lambda: DiskSearch(disk_radius, disk_sigma), True),
+       # ("DiskSearch", lambda: DiskSearch(disk_radius, disk_sigma), False),
+       # (
+       #     "DiskSearch (norm)",
+       #     lambda: DiskSearch(disk_radius, disk_sigma, normalize=True),
+       #     True,
+       # ),
+    ]
+)
 
-print(f"{'Search':<12} {'optimize':<9} {'time (s)':<10} {'l2 error'}")
-for search_name, search_class in available_searches:
-    for optimize in (True, False):
-        elapsed, error = train_autoencoder(
-            neighbor_search=search_class(), optimize=optimize
-        )
-        print(
-            f"{search_name:<12} {str(optimize):<9} {elapsed:<10.2f} "
-            f"{error:.2%}"
-        )
+comparison_results = []
+print(f"{'Search':<18} {'optimize':<9} {'time (s)':<10} {'l2 error'}")
+for search_name, search_factory, optimize in comparison_configs:
+    elapsed, error, reconstruction = train_autoencoder(
+        neighbor_search=search_factory(), optimize=optimize
+    )
+    label = f"{search_name}, optimize={optimize}"
+    comparison_results.append((label, error, reconstruction))
+    print(
+        f"{search_name:<18} {str(optimize):<9} {elapsed:<10.2f} "
+        f"{error:.2%}"
+    )
+
+
+# Temporary comparison plots: reconstruction and absolute error for each
+# search strategy with a shared color scale.
+real_field = input_data[0, 0, :, -1].cpu()
+grid_np = grid.cpu().numpy()
+ncols = 3
+nrows = (len(comparison_results) + ncols - 1) // ncols
+
+fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(12, 3.2 * nrows))
+for ax, (label, error, reconstruction) in zip(
+    axes.flat, comparison_results
+):
+    pic = ax.scatter(
+        grid_np[:, 0],
+        grid_np[:, 1],
+        c=reconstruction,
+        vmin=0.0,
+        vmax=1.0,
+        s=12,
+    )
+    ax.set_title(f"{label}\nl2 = {error:.2%}")
+    ax.set_aspect("equal")
+    fig.colorbar(pic, ax=ax)
+for ax in list(axes.flat)[len(comparison_results):]:
+    ax.axis("off")
+fig.suptitle("Reconstructions: neighbor search comparison")
+fig.tight_layout()
+plt.show()
+
+error_vmax = max(
+    (reconstruction - real_field).abs().max().item()
+    for _, _, reconstruction in comparison_results
+)
+fig, axes = plt.subplots(nrows=nrows, ncols=ncols, figsize=(12, 3.2 * nrows))
+for ax, (label, error, reconstruction) in zip(
+    axes.flat, comparison_results
+):
+    abs_error = (reconstruction - real_field).abs()
+    pic = ax.scatter(
+        grid_np[:, 0],
+        grid_np[:, 1],
+        c=abs_error,
+        vmin=0.0,
+        vmax=error_vmax,
+        s=12,
+    )
+    ax.set_title(f"{label}")
+    ax.set_aspect("equal")
+    fig.colorbar(pic, ax=ax)
+for ax in list(axes.flat)[len(comparison_results):]:
+    ax.axis("off")
+fig.suptitle("Absolute reconstruction errors")
+fig.tight_layout()
+plt.show()
+
+
+# Temporary plot of the radial `DiskSearch` supports and Gaussian weights.
+# We show the first three non-empty strides for the tutorial grid; replace
+# `shown_strides` with `[0, 1, 2]` to show the literal first three strides.
+probe_conv = ContinuousConvBlock(
+    input_numb_field=1,
+    output_numb_field=1,
+    filter_dim=[0.25, 0.25],
+    stride={
+        "domain": [1, 1],
+        "start": [0, 0],
+        "jumps": [0.2, 0.2],
+        "direction": [1, 1.0],
+    },
+    neighbor_search=DiskSearch(disk_radius, disk_sigma),
+)
+disk_index = probe_conv.neighbor_search(
+    input_data, probe_conv.stride, probe_conv.filter_dim
+)
+centers = (
+    probe_conv.stride + probe_conv.filter_dim * 0.5
+).detach().cpu()
+pair_lead = disk_index.pair_lead_idx.cpu()
+pair_point = disk_index.pair_point_idx.cpu()
+pair_stride = disk_index.pair_stride_idx.cpu()
+pair_weight = disk_index.pair_weight.cpu()
+counts = disk_index.counts_per_stride[0]
+shown_strides = torch.nonzero(
+    counts > 0, as_tuple=False
+).squeeze(1)[:3].tolist()
+
+fig, axes = plt.subplots(nrows=1, ncols=3, figsize=(15, 4))
+for ax, stride_idx in zip(axes, shown_strides):
+    selected = (pair_lead == 0) & (pair_stride == stride_idx)
+    point_ids = pair_point[selected]
+    weights = pair_weight[selected]
+    points = grid_np[point_ids.numpy()]
+
+    ax.scatter(
+        grid_np[:, 0],
+        grid_np[:, 1],
+        c="lightgray",
+        s=6,
+        alpha=0.6,
+        label="all mesh points",
+    )
+    color = ax.scatter(
+        points[:, 0],
+        points[:, 1],
+        c=weights.numpy(),
+        cmap="viridis",
+        vmin=0.0,
+        vmax=1.0,
+        s=30,
+        edgecolor="black",
+        linewidth=0.4,
+    )
+    disk = plt.Circle(
+        (centers[stride_idx, 0].item(), centers[stride_idx, 1].item()),
+        disk_radius,
+        fill=False,
+        edgecolor="red",
+        linewidth=2,
+    )
+    ax.add_patch(disk)
+    ax.scatter(
+        centers[stride_idx, 0].item(),
+        centers[stride_idx, 1].item(),
+        marker="x",
+        color="red",
+        s=60,
+    )
+    ax.set_title(
+        f"Stride {stride_idx}: {len(weights)} points\n"
+        f"center=({centers[stride_idx, 0]:.3f}, "
+        f"{centers[stride_idx, 1]:.3f})"
+    )
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    ax.set_aspect("equal")
+    ax.set_xlabel("x")
+    ax.set_ylabel("y")
+    fig.colorbar(color, ax=ax, label="Gaussian weight")
+
+fig.suptitle(
+    "DiskSearch supports (red circles) and truncated Gaussian weights"
+)
+fig.tight_layout()
+plt.show()
 
 
 # Now, let's explore some of the unique features of the filter.
